@@ -353,6 +353,11 @@
                     <!-- Bottom (not Stretch) so the buttons keep their natural height even though the
                          header grew a line when the "selected game" text was added above the title. -->
                     <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Bottom">
+                        <!-- Always-visible Join: launches the game the active tab has picked, so you
+                             don't have to switch back to that tab to find its Join button. -->
+                        <Button Content="Join" Style="{StaticResource AccentButton}" Padding="16,3" Margin="0,0,8,0"
+                                Command="{Binding JoinSelectedCommand}"
+                                ToolTip="Launch the selected account into the selected game"/>
                         <Button Content="{Binding AccountViewToggleText}" Command="{Binding ToggleAccountViewCommand}"
                                 Padding="10,3" Style="{StaticResource LavenderButton}"/>
                         <Button Content="Settings" Margin="8,0,0,0" Command="{Binding OpenSettingsCommand}"/>
@@ -642,7 +647,19 @@
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <TextBox Text="{Binding FinderQuery, UpdateSourceTrigger=PropertyChanged}" Tag="usernames or IDs, comma-separated"/>
+                            <!-- editable: type a new search, or pick a previous one from the dropdown -->
+                            <ComboBox IsEditable="True" StaysOpenOnEdit="True"
+                                      Text="{Binding FinderQuery, UpdateSourceTrigger=PropertyChanged}"
+                                      ItemsSource="{Binding FinderHistory}"
+                                      Tag="usernames or IDs, comma-separated"
+                                      ToolTip="Usernames or IDs, comma-separated. Previous searches are remembered.">
+                                <ComboBox.ContextMenu>
+                                    <ContextMenu>
+                                        <MenuItem Header="Clear search history"
+                                                  Command="{Binding PlacementTarget.DataContext.ClearFinderHistoryCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                    </ContextMenu>
+                                </ComboBox.ContextMenu>
+                            </ComboBox>
                             <Button Grid.Column="1" Content="Find" Margin="8,0,0,0" Style="{StaticResource AccentButton}" Command="{Binding FindPlayersCommand}"/>
                         </Grid>
                         <ListBox Margin="0,8,0,0" ItemsSource="{Binding FinderResults}"

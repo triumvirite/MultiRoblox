@@ -23,13 +23,25 @@ public sealed class SettingsStore
         }
         catch
         {
+            // Don't silently wipe every setting (Quick Join, favorites, theme…) on a single parse
+            // error — keep the unreadable file as <name>.corrupt for diagnosis / manual recovery,
+            // then start fresh.
             Current = new();
+            try { File.Copy(_path, _path + ".corrupt", overwrite: true); }
+            catch { /* best effort */ }
         }
     }
 
     public void Save()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
-        File.WriteAllText(_path, JsonSerializer.Serialize(Current, JsonOpts));
+        var json = JsonSerializer.Serialize(Current, JsonOpts);
+
+        // Write-then-rename so a crash / power loss mid-write can't leave a truncated settings.json
+        // that fails to parse on next start (which used to silently reset Quick Join, favorites, etc.).
+        var tmp = _path + ".tmp";
+        File.WriteAllText(tmp, json);
+        if (File.Exists(_path)) File.Replace(tmp, _path, null);
+        else File.Move(tmp, _path);
     }
 }

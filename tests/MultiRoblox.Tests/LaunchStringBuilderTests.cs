@@ -27,6 +27,14 @@ public class LaunchStringBuilderTests
     }
 
     [Fact]
+    public void FollowUser_produces_RequestFollowUser_url()
+    {
+        var url = LaunchStringBuilder.BuildPlaceLauncherUrl(JoinRequest.FollowUser(55, 12345));
+        Assert.Contains("request=RequestFollowUser", url);
+        Assert.Contains("userId=12345", url);
+    }
+
+    [Fact]
     public void PrivateServer_includes_access_and_link_codes()
     {
         var url = LaunchStringBuilder.BuildPlaceLauncherUrl(JoinRequest.Private(7, "acc de", "lnk"));

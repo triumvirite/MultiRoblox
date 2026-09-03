@@ -283,7 +283,11 @@ public partial class MainWindow : Window
         if (DoubleClickTarget(AccountList, e) is AccountItemViewModel acct)
         {
             if (acct.NeedsReLogin) Vm.ReLogin(acct);
-            else if (Vm.HasQuickJoin && App.Services.Settings.Current.DoubleClickToQuickJoin)
+            else if (!App.Services.Settings.Current.DoubleClickToQuickJoin)
+                Vm.Status = "Double-click to Quick Join is turned off — enable it in *Settings → Accounts*.";
+            else if (!Vm.HasQuickJoin)
+                Vm.Status = "No Quick Join game set — pick a game and press *Set as Quick Join* first.";
+            else
                 _ = Vm.QuickJoinAccountAsync(acct);
         }
     }

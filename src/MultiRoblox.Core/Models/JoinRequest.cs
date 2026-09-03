@@ -29,4 +29,8 @@ public sealed class JoinRequest
 
     public static JoinRequest Private(long placeId, string accessCode, string? linkCode = null) =>
         new() { Kind = JoinKind.PrivateServer, PlaceId = placeId, AccessCode = accessCode, LinkCode = linkCode };
+
+    /// <summary>Follow a user into whatever game/server they are currently in.</summary>
+    public static JoinRequest FollowUser(long placeId, long userId) =>
+        new() { Kind = JoinKind.FollowUser, PlaceId = placeId, FollowUserId = userId };
 }

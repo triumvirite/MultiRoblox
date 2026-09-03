@@ -118,6 +118,9 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private string _finderQuery = "";
     public ObservableCollection<PlayerFindResult> FinderResults { get; } = new();
 
+    /// <summary>Previous Player-finder searches, newest first — offered as a dropdown on the query box.</summary>
+    public ObservableCollection<string> FinderHistory { get; } = new();
+
     // --- theme toggle ---------------------------------------------
     [ObservableProperty] private string _themeToggleText = "";
     [ObservableProperty] private Brush _themeToggleBackground = Brushes.Transparent;
@@ -155,6 +158,7 @@ public partial class MainViewModel : ObservableObject
         RebuildCategories();
         ReloadFavorites();
         ReloadRecents();
+        ReloadFinderHistory();
         ReloadAccounts();
 
         _svc.KeepAlive.HealthChanged += (_, e) => OnUi(() =>
@@ -203,6 +207,10 @@ public partial class MainViewModel : ObservableObject
         SelectedRecent = null;
         GameName = "";
 
+        // Recents defaults to the most recent game so it's ready to join immediately.
+        if (value == JoinMode.Recents)
+            SelectedRecent = Recents.FirstOrDefault();
+
         NotifySelectedGame();
         NotifyLaunchStates();
     }
@@ -234,6 +242,8 @@ public partial class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(SelectedGameName));
         OnPropertyChanged(nameof(HasSelectedGame));
         OnPropertyChanged(nameof(SelectedGameHeader));
+        OnPropertyChanged(nameof(CanJoinSelected));
+        JoinSelectedCommand.NotifyCanExecuteChanged();
     }
 
     partial void OnGameNameChanged(string value) => NotifySelectedGame();
@@ -483,6 +493,29 @@ public partial class MainViewModel : ObservableObject
         JoinCommand.NotifyCanExecuteChanged();
         JoinFavoriteCommand.NotifyCanExecuteChanged();
         JoinRecentCommand.NotifyCanExecuteChanged();
+        JoinSelectedCommand.NotifyCanExecuteChanged();
+    }
+
+    // --- unified "Join" (always-visible header button; joins whatever the active tab has picked) ---
+
+    public bool CanJoinSelected =>
+        HasSelectedGame && SelectedAccount is not null && !Busy && !_batchLaunching;
+
+    [RelayCommand(CanExecute = nameof(CanJoinSelected))]
+    private async Task JoinSelectedAsync()
+    {
+        switch (JoinModeValue)
+        {
+            case JoinMode.Manual when JoinCommand.CanExecute(null):
+                await JoinAsync();
+                break;
+            case JoinMode.Favorites:
+                await JoinFavoriteAsync(SelectedFavorite);
+                break;
+            case JoinMode.Recents:
+                await JoinRecentAsync(SelectedRecent);
+                break;
+        }
     }
 
     partial void OnPlaceIdInputChanged(string value)
@@ -816,6 +849,11 @@ public partial class MainViewModel : ObservableObject
         foreach (var r in _svc.Settings.Current.Recents.OrderByDescending(r => r.LastPlayed))
             Recents.Add(r);
         OnPropertyChanged(nameof(HasNoRecents));
+
+        // Keep the most-recently-played game selected so "Join" / the header button work with no
+        // extra click. Only auto-pick when nothing valid is selected — don't fight a user choice.
+        if (SelectedRecent is null || !Recents.Contains(SelectedRecent))
+            SelectedRecent = Recents.FirstOrDefault();
     }
 
     private async Task RecordRecentAsync(long placeId, Account acc)
@@ -894,6 +932,36 @@ public partial class MainViewModel : ObservableObject
 
     // --- join: player finder ---------------------------------
 
+    private void ReloadFinderHistory()
+    {
+        FinderHistory.Clear();
+        foreach (var q in _svc.Settings.Current.RecentFinderQueries)
+            FinderHistory.Add(q);
+    }
+
+    private const int FinderHistoryCap = 15;
+
+    /// <summary>Push the just-run search to the top of the saved list (deduped, capped).</summary>
+    private void RememberFinderQuery(string query)
+    {
+        query = query.Trim();
+        if (query.Length == 0) return;
+        var list = _svc.Settings.Current.RecentFinderQueries;
+        list.RemoveAll(q => string.Equals(q, query, StringComparison.OrdinalIgnoreCase));
+        list.Insert(0, query);
+        if (list.Count > FinderHistoryCap) list.RemoveRange(FinderHistoryCap, list.Count - FinderHistoryCap);
+        _svc.Settings.Save();
+        OnUi(ReloadFinderHistory);
+    }
+
+    [RelayCommand]
+    private void ClearFinderHistory()
+    {
+        _svc.Settings.Current.RecentFinderQueries.Clear();
+        _svc.Settings.Save();
+        ReloadFinderHistory();
+    }
+
     private bool CanFindPlayers() => _svc.Accounts.Accounts.Count > 0;
 
     [RelayCommand(CanExecute = nameof(CanFindPlayers))]
@@ -904,6 +972,8 @@ public partial class MainViewModel : ObservableObject
         FinderResults.Clear();
         var names = FinderQuery.Split(new[] { ',', ' ', '\n', '\r', ';' }, StringSplitOptions.RemoveEmptyEntries);
         if (names.Length == 0) { Status = "Enter usernames or IDs."; return; }
+
+        RememberFinderQuery(FinderQuery);
 
         try
         {
@@ -918,7 +988,9 @@ public partial class MainViewModel : ObservableObject
 
             foreach (var p in await games.FindPlayersAsync(ids))
             {
-                bool joinable = p is { PresenceType: 2, PlaceId: > 0 } && !string.IsNullOrEmpty(p.GameId);
+                // "Follow user" only needs a place id — Roblox resolves the exact server itself, so a
+                // hidden gameId (common for non-friends) no longer blocks the Join button.
+                bool joinable = p is { PresenceType: 2, PlaceId: > 0 };
                 string where = p.PresenceType switch
                 {
                     0 => "offline",
@@ -938,8 +1010,10 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private async Task JoinFoundPlayerAsync(PlayerFindResult? r)
     {
-        if (r is null || !r.Joinable || r.PlaceId is not { } place || r.GameId is not { } job) return;
-        await LaunchManyAsync(TargetAccounts(), JoinRequest.Server(place, job));
+        if (r is null || !r.Joinable || r.PlaceId is not { } place) return;
+        // Follow the user in — matches Roblox's own profile "Join" and works even when the exact
+        // server job id isn't visible to us.
+        await LaunchManyAsync(TargetAccounts(), JoinRequest.FollowUser(place, r.UserId));
     }
 
     // --- launching & instances -------------------------------

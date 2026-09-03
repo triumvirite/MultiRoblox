@@ -34,6 +34,38 @@ public class StorageTests
     }
 
     [Fact]
+    public void SettingsStore_roundtrips_and_survives_a_corrupt_file()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mr-settings-{Guid.NewGuid():N}.json");
+        try
+        {
+            var store = new SettingsStore(path);
+            store.Load();
+            store.Current.QuickJoinPlaceId = 987654;
+            store.Current.QuickJoinName = "My Game";
+            store.Save();
+
+            var reopened = new SettingsStore(path);
+            reopened.Load();
+            Assert.Equal(987654, reopened.Current.QuickJoinPlaceId);
+            Assert.Equal("My Game", reopened.Current.QuickJoinName);
+
+            // A truncated / unparseable file must not throw and must keep a .corrupt copy.
+            File.WriteAllText(path, "{ this is not valid json");
+            var recovered = new SettingsStore(path);
+            recovered.Load();
+            Assert.Equal(0, recovered.Current.QuickJoinPlaceId);
+            Assert.True(File.Exists(path + ".corrupt"));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(path + ".corrupt");
+            File.Delete(path + ".tmp");
+        }
+    }
+
+    [Fact]
     public void Passphrase_layer_requires_correct_passphrase()
     {
         byte[] plain = System.Text.Encoding.UTF8.GetBytes("hello world");

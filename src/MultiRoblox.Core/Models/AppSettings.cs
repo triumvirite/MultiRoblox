@@ -49,6 +49,9 @@ public sealed class AppSettings
     /// <summary>Games launched through the app, newest first (capped).</summary>
     public List<RecentGame> Recents { get; set; } = new();
 
+    /// <summary>Recent Player-finder searches (as typed), newest first (capped).</summary>
+    public List<string> RecentFinderQueries { get; set; } = new();
+
     /// <summary>Optional extra passphrase layer on top of DPAPI. Empty = DPAPI only.</summary>
     public bool UsePassphrase { get; set; } = false;
 
