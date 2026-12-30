@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using CommunityToolkit.Mvvm.ComponentModel;
 using MultiRoblox.Core.Models;
 using MultiRoblox.Core.Services;
@@ -87,14 +86,31 @@ public partial class AccountItemViewModel : ObservableObject
     /// <summary>Comma-joined category list shown in the account grid's "Categories" cell.</summary>
     public string CategoriesText => Model.Categories.Count > 0 ? string.Join(", ", Model.Categories) : "—";
 
-    /// <summary>Checkable list backing the "Categories" popup. Rebuilt via <see cref="SetCategoryUniverse"/>.</summary>
-    public ObservableCollection<CategoryChoice> CategoryChoices { get; } = new();
+    // Share the names between rows. Only materialize choices when the grid binds a popup.
+    private IReadOnlyList<string> _categoryNames = Array.Empty<string>();
+    private CategoryChoice[]? _choices;
+    public IReadOnlyList<CategoryChoice> CategoryChoices =>
+        _choices ??= _categoryNames.Select(n => new CategoryChoice(this, n)).ToArray();
 
-    public void SetCategoryUniverse(IEnumerable<string> allCategories)
+    public void SetCategoryUniverse(IReadOnlyList<string> allCategories)
     {
-        CategoryChoices.Clear();
-        foreach (var n in allCategories)
-            CategoryChoices.Add(new CategoryChoice(this, n));
+        if (ReferenceEquals(_categoryNames, allCategories)) return;
+        _categoryNames = allCategories;
+        ResetChoices();
+    }
+
+    private void ResetChoices()
+    {
+        if (_choices is null) return;
+        _choices = null;
+        OnPropertyChanged(nameof(CategoryChoices));
+    }
+
+    public void RefreshCategories()
+    {
+        ResetChoices();
+        OnPropertyChanged(nameof(Categories));
+        OnPropertyChanged(nameof(CategoriesText));
     }
 
     public void SetCategoryMembership(string name, bool member)
@@ -135,11 +151,6 @@ public partial class AccountItemViewModel : ObservableObject
         Label = Model.DisplayLabel;
         Alias = Model.Alias;
         Note = Model.Note;
-        OnPropertyChanged(nameof(ListLabel));
-        OnPropertyChanged(nameof(HasNote));
-        OnPropertyChanged(nameof(Categories));
-        OnPropertyChanged(nameof(CategoriesText));
-        NotifyStatus();
     }
 
     partial void OnHealthChanged(AccountHealth value) => NotifyStatus();

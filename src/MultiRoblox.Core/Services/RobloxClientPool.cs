@@ -25,7 +25,7 @@ public sealed class RobloxClientPool : IDisposable
                 var current = _store.FindById(account.Id);
                 if (current is null || current.SecurityToken == newToken) return;
                 current.SecurityToken = newToken;
-                _store.Update(current);
+                _store.Save();   // no visible account fields changed
             };
             return client;
         });

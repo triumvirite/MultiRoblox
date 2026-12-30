@@ -24,6 +24,7 @@ public partial class AddAccountWindow : Window
         if (_relogin is not null)
             Title = $"Re-login — {_relogin.Username}";
         Loaded += OnLoaded;
+        Closed += (_, _) => Web.Dispose();
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -31,7 +32,9 @@ public partial class AddAccountWindow : Window
         try
         {
             var env = await CoreWebView2Environment.CreateAsync(userDataFolder: AppPaths.WebViewData);
+            if (!IsLoaded) return;
             await Web.EnsureCoreWebView2Async(env);
+            if (!IsLoaded) return;
 
             // Always start signed-out: wipe any session left from a previous "Sign in" so the user
             // never has to click Reset. Done on open (not close) — deferring a window close to run
@@ -43,6 +46,7 @@ public partial class AddAccountWindow : Window
             }
             catch (Exception ex) { Serilog.Log.Warning(ex, "AddAccount: clearing prior browser data failed"); }
 
+            if (!IsLoaded) return;
             Web.CoreWebView2.Navigate("https://www.roblox.com/login");
             Web.NavigationCompleted += async (_, _) => await TryCaptureCookieAsync();
             LoginStatus.Text = "Waiting for login…";
@@ -112,17 +116,19 @@ public partial class AddAccountWindow : Window
                 _relogin.SecurityToken = client.CurrentToken;
                 _svc.Accounts.Update(_relogin);
                 _svc.Pool.Invalidate(_relogin.Id);
+                _svc.KeepAlive.MarkValidated(_relogin.Id);
                 status($"Re-logged in as {user.Name}.");
             }
             else
             {
-                _svc.Accounts.Add(new Account
+                var account = _svc.Accounts.Add(new Account
                 {
                     Username = user.Name,
                     DisplayName = user.DisplayName,
                     UserId = user.Id,
                     SecurityToken = client.CurrentToken,
                 });
+                _svc.KeepAlive.MarkValidated(account.Id);
                 status($"Added {user.Name}.");
             }
 

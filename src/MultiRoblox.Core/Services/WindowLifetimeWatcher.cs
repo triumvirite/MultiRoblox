@@ -44,9 +44,9 @@ internal sealed class WindowLifetimeWatcher : IDisposable
 
     private readonly ILogger? _log;
     private readonly ConcurrentDictionary<int, Action> _watched = new();
+    private readonly ConcurrentDictionary<int, byte> _pending = new();
     private readonly WinEventProc _proc;          // kept alive so the delegate isn't collected
     private readonly Thread _thread;
-    private readonly ManualResetEventSlim _ready = new(false);
     private IntPtr _hook;
     private uint _threadId;
     private volatile bool _disposed;
@@ -57,7 +57,6 @@ internal sealed class WindowLifetimeWatcher : IDisposable
         _proc = OnWinEvent;
         _thread = new Thread(Run) { IsBackground = true, Name = "MR-WinEventHook" };
         _thread.Start();
-        _ready.Wait(2000);
     }
 
     public void Watch(int pid, Action onLastWindowGone) => _watched[pid] = onLastWindowGone;
@@ -69,7 +68,6 @@ internal sealed class WindowLifetimeWatcher : IDisposable
         _threadId = GetCurrentThreadId();
         _hook = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, IntPtr.Zero, _proc, 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-        _ready.Set();
 
         if (_hook == IntPtr.Zero) { _log?.LogWarning("SetWinEventHook failed; falling back to polling only."); return; }
 
@@ -86,22 +84,31 @@ internal sealed class WindowLifetimeWatcher : IDisposable
     private void OnWinEvent(IntPtr hHook, uint ev, IntPtr hwnd, int idObject, int idChild,
         uint dwEventThread, uint dwmsEventTime)
     {
-        if (hwnd == IntPtr.Zero || idObject != OBJID_WINDOW || idChild != 0 || _watched.IsEmpty) return;
+        if (ev != EVENT_OBJECT_HIDE && ev != EVENT_OBJECT_DESTROY) return;
+        if (hwnd == IntPtr.Zero || idObject != OBJID_WINDOW || idChild != 0) return;
 
         GetWindowThreadProcessId(hwnd, out uint pidU);
         int pid = (int)pidU;
-        if (!_watched.ContainsKey(pid) || HasVisibleTopLevelWindow(pid)) return;
+        if (!_watched.ContainsKey(pid) || !_pending.TryAdd(pid, 0)) return;
 
         // Debounce: Roblox briefly hides its window during some transitions. Only act if it's
         // still gone ~1.5s later.
-        Task.Delay(1500).ContinueWith(_ =>
+        Task.Delay(1500).ContinueWith(task =>
         {
+            _pending.TryRemove(pid, out _);
             if (_disposed) return;
             if (_watched.TryGetValue(pid, out var onGone) && !HasVisibleTopLevelWindow(pid))
             {
                 try { onGone(); } catch (Exception e) { _log?.LogDebug(e, "window-gone callback threw"); }
             }
         });
+    }
+
+    internal static int VisibleOwner(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd) || GetWindow(hwnd, GW_OWNER) != IntPtr.Zero) return 0;
+        GetWindowThreadProcessId(hwnd, out uint pid);
+        return (int)pid;
     }
 
     private static bool HasVisibleTopLevelWindow(int pid)
@@ -125,8 +132,7 @@ internal sealed class WindowLifetimeWatcher : IDisposable
         if (_disposed) return;
         _disposed = true;
         _watched.Clear();
-        if (_threadId != 0) PostThreadMessage(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        if (_thread.IsAlive && _threadId != 0) PostThreadMessage(_threadId, WM_QUIT, IntPtr.Zero, IntPtr.Zero);
         _thread.Join(1500);
-        _ready.Dispose();
     }
 }

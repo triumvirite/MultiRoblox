@@ -15,6 +15,23 @@ public sealed class RobloxClient : IDisposable
     private const string RoblosecurityName = ".ROBLOSECURITY";
     private static readonly Uri RobloxRoot = new("https://www.roblox.com");
 
+    // Games and utilities supply authentication per request. Pool connections without retaining
+    // any account's cookies or forwarding manually supplied headers to redirect targets.
+    internal static HttpClient RequestClient { get; } = CreateRequestClient();
+
+    private static HttpClient CreateRequestClient()
+    {
+        var http = new HttpClient(new SocketsHttpHandler
+        {
+            UseCookies = false,
+            AllowAutoRedirect = false,
+            AutomaticDecompression = DecompressionMethods.All,
+            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        }) { Timeout = TimeSpan.FromSeconds(20) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("MultiRoblox/1.0");
+        return http;
+    }
+
     private readonly HttpClient _http;
     private readonly CookieContainer _cookies;
     private string? _csrf;

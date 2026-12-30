@@ -31,7 +31,7 @@ public sealed class AppServices : IDisposable
             .MinimumLevel.Information()
             .WriteTo.File(Path.Combine(AppPaths.LogsDir, "multiroblox-.log"),
                 rollingInterval: RollingInterval.Day, retainedFileCountLimit: 7,
-                shared: true, flushToDiskInterval: TimeSpan.FromMilliseconds(500))
+                shared: true)
             .CreateLogger();
         LoggerFactory = new SerilogLoggerFactory(Log.Logger);
 

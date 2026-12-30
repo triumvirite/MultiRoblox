@@ -11,14 +11,9 @@ namespace MultiRoblox.Core.Services;
 public sealed class GamesClient
 {
     private readonly RobloxClient _client;
-    private readonly HttpClient _http;
+    private readonly HttpClient _http = RobloxClient.RequestClient;
 
-    public GamesClient(RobloxClient client)
-    {
-        _client = client;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("MultiRoblox/1.0");
-    }
+    public GamesClient(RobloxClient client) => _client = client;
 
     // --- Server browser -------------------------------------------------
 

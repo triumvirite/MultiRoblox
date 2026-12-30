@@ -17,6 +17,7 @@ public partial class BrowserWindow : Window
         InitializeComponent();
         Title = $"Roblox — {account.DisplayLabel}";
         Loaded += OnLoaded;
+        Closed += (_, _) => Web.Dispose();
     }
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
@@ -24,7 +25,10 @@ public partial class BrowserWindow : Window
         // Per-account profile folder so multiple browser windows don't clash.
         string profile = Path.Combine(AppPaths.WebViewData, "browser", _account.Id.ToString("N"));
         var env = await CoreWebView2Environment.CreateAsync(userDataFolder: profile);
-        await Web.EnsureCoreWebView2Async(env);
+        if (!IsLoaded) return;
+        try { await Web.EnsureCoreWebView2Async(env); }
+        catch when (!IsLoaded) { return; }
+        if (!IsLoaded) return;
 
         var cm = Web.CoreWebView2.CookieManager;
         foreach (var domain in new[] { ".roblox.com", "www.roblox.com" })

@@ -492,8 +492,8 @@ public partial class MainWindow : Window
                 StaysOpenOnClick = true,
                 Command = new SimpleCommand(() =>
                 {
-                    foreach (var t in targets)
-                        if (allIn) Vm.UnassignCategory(t, c); else Vm.AssignCategory(t, c);
+                    allIn = !allIn;
+                    Vm.SetCategory(targets, c, allIn);
                 }),
             });
         }
@@ -510,7 +510,7 @@ public partial class MainWindow : Window
             menu.Items.Add(new MenuItem
             {
                 Header = "Remove from all categories",
-                Command = new SimpleCommand(() => { foreach (var t in targets) Vm.ClearCategories(t); }),
+                Command = new SimpleCommand(() => Vm.SetCategory(targets, null, false)),
             });
 
         // "Leave Current Instance" — only for accounts that are actually in-game right now.

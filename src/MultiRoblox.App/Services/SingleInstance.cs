@@ -19,8 +19,7 @@ public sealed class SingleInstance : IDisposable
 
     private readonly Mutex? _mutex;
     private readonly EventWaitHandle? _signal;
-    private Thread? _listener;
-    private volatile bool _running;
+    private RegisteredWaitHandle? _listener;
 
     private SingleInstance(Mutex? mutex, EventWaitHandle? signal)
     {
@@ -58,32 +57,14 @@ public sealed class SingleInstance : IDisposable
     public void ListenForActivation(Action onActivate)
     {
         if (_signal is null) return;
-        _running = true;
-        _listener = new Thread(() =>
-        {
-            while (_running)
-            {
-                try
-                {
-                    if (!_signal.WaitOne(1000)) continue;
-                    if (!_running) break;
-                    Application.Current?.Dispatcher.BeginInvoke(onActivate);
-                }
-                catch { break; }
-            }
-        })
-        {
-            IsBackground = true,
-            Name = "SingleInstance.Activate",
-        };
-        _listener.Start();
+        _listener = ThreadPool.RegisterWaitForSingleObject(_signal,
+            (_, _) => Application.Current?.Dispatcher.BeginInvoke(onActivate),
+            null, Timeout.Infinite, executeOnlyOnce: false);
     }
 
     public void Dispose()
     {
-        _running = false;
-        try { _signal?.Set(); } catch { }
-        _listener?.Join(1500);
+        _listener?.Unregister(null);
         try { _mutex?.ReleaseMutex(); } catch { }
         _mutex?.Dispose();
         _signal?.Dispose();

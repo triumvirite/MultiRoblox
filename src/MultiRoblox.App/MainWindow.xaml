@@ -205,6 +205,7 @@
                 </Grid>
 
                 <ListBox x:Name="AccountList" Margin="4" Background="Transparent" BorderThickness="0"
+                         VirtualizingPanel.VirtualizationMode="Recycling"
                          ItemsSource="{Binding AccountsView}"
                          SelectedItem="{Binding SelectedAccount}"
                          SelectionMode="Extended"

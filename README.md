@@ -22,7 +22,7 @@ This stores nothing off your machine, and talks only to official `*.roblox.com` 
      powershell -ExecutionPolicy Bypass -File publish.ps1
      ```
      Result: one self-contained `src/MultiRoblox.App/bin/Release/net8.0-windows/win-x64/publish/MultiRoblox.exe`
-     (~180 MB, .NET bundled in — copy it anywhere). Or just `dotnet run --project src/MultiRoblox.App`
+     (~80 MiB, .NET bundled in — copy it anywhere). Or just `dotnet run --project src/MultiRoblox.App`
      to run without building an exe.
 
 2. Launch it. Click **Add** (bottom-left), sign in through the built-in login window, and the account

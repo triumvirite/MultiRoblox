@@ -145,6 +145,7 @@ public partial class MainViewModel : ObservableObject
     [ObservableProperty] private bool _updateInstalling;
     [ObservableProperty] private double _updateProgress;
     private UpdateInfo? _cachedUpdate;
+    private readonly UpdateService _updates = new();
 
     public MainViewModel(AppServices svc)
     {
@@ -155,7 +156,6 @@ public partial class MainViewModel : ObservableObject
 
         AccountGrid = new CollectionViewSource { Source = Accounts }.View;
 
-        RebuildCategories();
         ReloadFavorites();
         ReloadRecents();
         ReloadFinderHistory();
@@ -163,15 +163,14 @@ public partial class MainViewModel : ObservableObject
 
         _svc.KeepAlive.HealthChanged += (_, e) => OnUi(() =>
         {
-            var vm = Accounts.FirstOrDefault(a => a.Id == e.AccountId);
-            if (vm is not null) vm.Health = e.Health;
+            if (_rows.TryGetValue(e.AccountId, out var vm)) vm.Health = e.Health;
         });
         // non-blocking: this event fires from the WinEvent-hook / poll threads
         _svc.Instances.InstanceChanged += (_, inst) =>
             Application.Current?.Dispatcher.BeginInvoke(() => SyncInstance(inst));
         // Quick Join button (grayed / "Already in this game!") depends on which instances are running
         Instances.CollectionChanged += (_, _) => NotifyQuickJoinState();
-        _svc.Accounts.Changed += (_, _) => OnUi(() => { RebuildCategories(); ReloadAccounts(); });
+        _svc.Accounts.Changed += (_, _) => OnUi(ReloadAccounts);
 
         if (Enum.TryParse<JoinMode>(_svc.Settings.Current.JoinMode, out var savedMode))
             JoinModeValue = savedMode;
@@ -258,34 +257,35 @@ public partial class MainViewModel : ObservableObject
         || c.Equals(AllCategories, StringComparison.OrdinalIgnoreCase)
         || c.Equals(NewCategoryItem, StringComparison.OrdinalIgnoreCase);
 
-    public void RebuildCategories()
+    private IReadOnlyList<string> _categoryNames = Array.Empty<string>();
+
+    private void RebuildCategories(IReadOnlyList<Account>? accounts = null)
     {
-        // One-time cleanup: earlier builds let the "Add new category…" action row be clicked as if it
-        // were a real category, which persisted the sentinel string onto accounts / settings. Strip it.
-        bool cleaned = _svc.Settings.Current.Categories.RemoveAll(IsReservedCategory) > 0;
-        foreach (var a in _svc.Accounts.Accounts)
-            if (a.Categories.RemoveAll(IsReservedCategory) > 0) { _svc.Accounts.Update(a); cleaned = true; }
-        if (cleaned) { _svc.Settings.Save(); Serilog.Log.Information("RebuildCategories: stripped reserved-name categories from stored data"); }
+        accounts ??= _svc.Accounts.Accounts;
+        // Older versions sometimes saved the category menu's action row as a real category.
+        if (_svc.Settings.Current.Categories.RemoveAll(IsReservedCategory) > 0) _svc.Settings.Save();
+        bool cleaned = false;
+        foreach (var account in accounts)
+            cleaned |= account.Categories.RemoveAll(IsReservedCategory) > 0;
+        if (cleaned) _svc.Accounts.Save();
 
-        var wanted = new List<string> { AllCategories };
-        wanted.AddRange(_svc.Settings.Current.Categories);
-        wanted.AddRange(_svc.Accounts.Accounts.SelectMany(a => a.Categories));
-        var distinct = wanted.Where(c => !string.IsNullOrWhiteSpace(c) && !c.Equals(NewCategoryItem, StringComparison.OrdinalIgnoreCase))
-                             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var names = _svc.Settings.Current.Categories.Concat(accounts.SelectMany(a => a.Categories))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (Categories.Count > 0 && _categoryNames.SequenceEqual(names)) return;
+        _categoryNames = names;
 
+        var selected = SelectedCategory;
         _rebuildingCategories = true;
         Categories.Clear();
-        foreach (var c in distinct) Categories.Add(c);
-        Categories.Add(NewCategoryItem);   // action row, pinned to the bottom
-        if (!Categories.Contains(SelectedCategory) || SelectedCategory == NewCategoryItem)
-            SelectedCategory = AllCategories;
+        Categories.Add(AllCategories);
+        foreach (var name in names) Categories.Add(name);
+        Categories.Add(NewCategoryItem);
+        SelectedCategory = selected != NewCategoryItem && Categories.Contains(selected) ? selected : AllCategories;
         _rebuildingCategories = false;
+        _lastRealCategory = SelectedCategory;
+        if (selected != SelectedCategory) AccountsView.Refresh();
 
-        // keep the per-row "Categories" popups in sync with the real category list
-        var real = _svc.Settings.Current.Categories
-            .Concat(_svc.Accounts.Accounts.SelectMany(a => a.Categories))
-            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        foreach (var row in Accounts) row.SetCategoryUniverse(real);
+        foreach (var row in Accounts) row.SetCategoryUniverse(names);
     }
 
     private bool _rebuildingCategories;
@@ -305,64 +305,54 @@ public partial class MainViewModel : ObservableObject
         return name;
     }
 
-    /// <summary>Create a category (via prompt) and move the given accounts into it.</summary>
-    public void NewCategoryAndAssign(IEnumerable<AccountItemViewModel> items)
+    public void NewCategoryAndAssign(IReadOnlyList<AccountItemViewModel> items)
     {
-        if (PromptNewCategory() is { } name)
-            foreach (var it in items) AssignCategory(it, name);
+        if (PromptNewCategory() is { } name) SetCategory(items, name, true);
     }
 
-    /// <summary>"Add new category…" from a grid row's Categories popup.</summary>
     [RelayCommand]
     private void AddCategoryToRow(AccountItemViewModel? row)
     {
-        if (row is null) return;
-        if (PromptNewCategory() is { } name) row.SetCategoryMembership(name, true);
+        if (row is not null) NewCategoryAndAssign(new[] { row });
     }
 
-
-    /// <summary>Add <paramref name="item"/> to <paramref name="category"/> if it isn't already in it.</summary>
-    public void AssignCategory(AccountItemViewModel item, string category)
+    /// <summary>Apply one menu action to the selection and persist the whole batch once.</summary>
+    public void SetCategory(IReadOnlyList<AccountItemViewModel> items, string? category, bool member)
     {
-        if (IsReservedCategory(category)) return;
-        if (!item.Model.Categories.Any(c => c.Equals(category, StringComparison.OrdinalIgnoreCase)))
+        if (category is not null && IsReservedCategory(category)) return;
+        int changed = 0;
+        foreach (var item in items)
         {
-            item.Model.Categories.Add(category);
-            _svc.Accounts.Update(item.Model);
-            item.Refresh();
+            var categories = item.Model.Categories;
+            if (category is null)
+            {
+                if (categories.Count == 0) continue;
+                categories.Clear();
+            }
+            else if (member)
+            {
+                if (item.InCategory(category)) continue;
+                categories.Add(category);
+            }
+            else if (categories.RemoveAll(c => c.Equals(category, StringComparison.OrdinalIgnoreCase)) == 0)
+                continue;
+
+            item.RefreshCategories();
+            changed++;
         }
-        Status = $"Added *{item.Label}* to *{category}*.";
-    }
+        if (changed == 0) return;
+        _svc.Accounts.Save();
+        RebuildCategories();
+        if (SelectedCategory != AllCategories) AccountsView.Refresh();
 
-    public void UnassignCategory(AccountItemViewModel item, string category)
-    {
-        if (item.Model.Categories.RemoveAll(c => c.Equals(category, StringComparison.OrdinalIgnoreCase)) > 0)
-        {
-            _svc.Accounts.Update(item.Model);
-            item.Refresh();
-            Status = $"Removed *{item.Label}* from *{category}*.";
-        }
-    }
-
-    /// <summary>Toggle membership — used by the checkable "Add to category" submenu.</summary>
-    public void ToggleCategory(AccountItemViewModel item, string category)
-    {
-        if (item.InCategory(category)) UnassignCategory(item, category);
-        else AssignCategory(item, category);
-    }
-
-    public void ClearCategories(AccountItemViewModel item)
-    {
-        if (item.Model.Categories.Count == 0) return;
-        item.Model.Categories.Clear();
-        _svc.Accounts.Update(item.Model);
-        item.Refresh();
-        Status = $"Removed *{item.Label}* from all categories.";
+        string target = items.Count == 1 ? $"*{items[0].Label}*" : $"{changed} accounts";
+        Status = category is null ? $"Removed {target} from all categories."
+            : member ? $"Added {target} to *{category}*." : $"Removed {target} from *{category}*.";
     }
 
     /// <summary>How many accounts currently sit in <paramref name="category"/>.</summary>
     public int CountInCategory(string category) =>
-        _svc.Accounts.Accounts.Count(a => a.Categories.Any(c => c.Equals(category, StringComparison.OrdinalIgnoreCase)));
+        Accounts.Count(a => a.InCategory(category));
 
     /// <summary>Delete a category outright: drop it from the settings list and from every account.</summary>
     public void RemoveCategoryEverywhere(string category)
@@ -370,12 +360,13 @@ public partial class MainViewModel : ObservableObject
         if (IsReservedCategory(category)) return;
 
         int touched = 0;
-        foreach (var a in _svc.Accounts.Accounts)
-            if (a.Categories.RemoveAll(c => c.Equals(category, StringComparison.OrdinalIgnoreCase)) > 0)
+        foreach (var row in Accounts)
+            if (row.Model.Categories.RemoveAll(c => c.Equals(category, StringComparison.OrdinalIgnoreCase)) > 0)
             {
-                _svc.Accounts.Update(a);
+                row.RefreshCategories();
                 touched++;
             }
+        if (touched > 0) _svc.Accounts.Save();
 
         _svc.Settings.Current.Categories.RemoveAll(c => c.Equals(category, StringComparison.OrdinalIgnoreCase));
         _svc.Settings.Save();
@@ -384,7 +375,6 @@ public partial class MainViewModel : ObservableObject
             SelectedCategory = AllCategories;
 
         RebuildCategories();
-        ReloadAccounts();
         Status = touched > 0
             ? $"Removed category *{category}* from {touched} account(s)."
             : $"Removed category *{category}*.";
@@ -416,37 +406,58 @@ public partial class MainViewModel : ObservableObject
 
     // --- account list -------------------------------------------
 
+    private readonly Dictionary<Guid, AccountItemViewModel> _rows = new();
+
     private void ReloadAccounts()
     {
-        var selectedId = SelectedAccount?.Id;
-        Accounts.Clear();
-        foreach (var acc in _svc.Accounts.Accounts)
+        var accounts = _svc.Accounts.Accounts;
+        RebuildCategories(accounts);
+
+        // Keep existing rows (including selection and live instance state) across store changes.
+        if (_rows.Count > 0)
         {
-            // Alias/Note edits mutate the shared Account object in place, so a plain Save persists
-            // them — no Changed event (which would rebuild every row mid-edit).
+            var ids = accounts.Select(a => a.Id).ToHashSet();
+            for (int i = Accounts.Count - 1; i >= 0; i--)
+            {
+                if (ids.Contains(Accounts[i].Id)) continue;
+                _rows.Remove(Accounts[i].Id);
+                Accounts.RemoveAt(i);
+            }
+        }
+
+        bool refilter = false;
+        for (int i = 0; i < accounts.Count; i++)
+        {
+            var acc = accounts[i];
+            if (_rows.TryGetValue(acc.Id, out var existing))
+            {
+                if (!ReferenceEquals(Accounts[i], existing)) Accounts.Move(Accounts.IndexOf(existing), i);
+                if (ReferenceEquals(existing.Model, acc))
+                {
+                    refilter |= existing.Label != acc.DisplayLabel;
+                    existing.Refresh();
+                    continue;
+                }
+                Accounts.RemoveAt(i);
+            }
+
             var row = new AccountItemViewModel(acc)
             {
                 Health = _svc.KeepAlive.GetHealth(acc.Id),
-                Persist = () => _svc.Accounts.Save(),
+                Persist = _svc.Accounts.Save,
             };
-            row.SetCategoryUniverse(_svc.Settings.Current.Categories
-                .Concat(_svc.Accounts.Accounts.SelectMany(a => a.Categories))
-                .Distinct(StringComparer.OrdinalIgnoreCase));
-            // carry over "in-game" state — ReloadAccounts rebuilds every row from scratch (e.g. after
-            // a drag-reorder) and would otherwise drop it back to "Signed in".
+            row.SetCategoryUniverse(_categoryNames);
             var inst = Instances.FirstOrDefault(x => x.Model.AccountId == acc.Id);
             if (inst is not null)
             {
                 row.IsInGame = true;
                 row.InGameName = !string.IsNullOrWhiteSpace(inst.GameName) ? inst.GameName : inst.PlaceLine;
             }
-            Accounts.Add(row);
+            _rows[acc.Id] = row;
+            Accounts.Insert(i, row);
         }
-        AccountsView.Refresh();
-        if (selectedId is not null)
-            SelectedAccount = Accounts.FirstOrDefault(a => a.Id == selectedId);
-
-        FindPlayersCommand.NotifyCanExecuteChanged();   // depends only on "any account exists"
+        if (refilter && !string.IsNullOrWhiteSpace(SearchText)) AccountsView.Refresh();
+        FindPlayersCommand.NotifyCanExecuteChanged();
     }
 
     private bool FilterAccount(object o)
@@ -586,7 +597,7 @@ public partial class MainViewModel : ObservableObject
                     acc.SavedJobId = join.JobId ?? "";
                 }
                 acc.LastUsed = DateTimeOffset.Now;
-                _svc.Accounts.Update(acc);
+                _svc.Accounts.Save();
                 await LaunchAsync(acc, join);
                 if (i < accounts.Count - 1) await Task.Delay(2000);   // let Roblox settle between launches
             }
@@ -780,7 +791,7 @@ public partial class MainViewModel : ObservableObject
     // up the game's name (and falls back to "Place <id>" if there is none).
     private bool CanAddFavorite() => GameLinkParser.TryParse(PlaceIdInput, out _);
 
-    private Account? AnyAccountForLookup => SelectedAccount?.Model ?? _svc.Accounts.Accounts.FirstOrDefault();
+    private Account? AnyAccountForLookup => SelectedAccount?.Model ?? Accounts.FirstOrDefault()?.Model;
 
     [RelayCommand(CanExecute = nameof(CanAddFavorite))]
     private async Task AddFavoriteAsync()
@@ -856,17 +867,13 @@ public partial class MainViewModel : ObservableObject
             SelectedRecent = Recents.FirstOrDefault();
     }
 
-    private async Task RecordRecentAsync(long placeId, Account acc)
+    private void RecordRecent(long placeId, string gameName)
     {
         if (placeId <= 0) return;
         var list = _svc.Settings.Current.Recents;
         var existing = list.FirstOrDefault(r => r.PlaceId == placeId);
         string name = existing?.Name ?? "";
-        if (string.IsNullOrEmpty(name))
-        {
-            try { name = await new GamesClient(_svc.Pool.Get(acc)).GetPlaceNameAsync(placeId) ?? ""; } catch { }
-            if (string.IsNullOrEmpty(name)) name = $"Place {placeId}";
-        }
+        if (string.IsNullOrEmpty(name)) name = string.IsNullOrEmpty(gameName) ? $"Place {placeId}" : gameName;
         list.RemoveAll(r => r.PlaceId == placeId);
         list.Insert(0, new RecentGame { PlaceId = placeId, Name = name, LastPlayed = DateTimeOffset.Now });
         if (list.Count > RecentsCap) list.RemoveRange(RecentsCap, list.Count - RecentsCap);
@@ -962,7 +969,7 @@ public partial class MainViewModel : ObservableObject
         ReloadFinderHistory();
     }
 
-    private bool CanFindPlayers() => _svc.Accounts.Accounts.Count > 0;
+    private bool CanFindPlayers() => Accounts.Count > 0;
 
     [RelayCommand(CanExecute = nameof(CanFindPlayers))]
     private async Task FindPlayersAsync()
@@ -1044,9 +1051,8 @@ public partial class MainViewModel : ObservableObject
             var inst = _svc.Instances.Register(acc, join, result.Process, result.Group, result.BrowserTrackerId);
             InstanceItemViewModel row = new(inst);
             OnUi(() => Instances.Add(row));
-            _ = FillInstanceGameNameAsync(row, acc);
+            _ = UpdateLaunchDetailsAsync(row, acc);
             Status = $"Launched *{acc.DisplayLabel}*.";
-            _ = RecordRecentAsync(join.PlaceId, acc);
         }
         catch (Exception ex)
         {
@@ -1056,26 +1062,20 @@ public partial class MainViewModel : ObservableObject
         finally { Busy = false; }
     }
 
-    /// <summary>Look up the place name for a running-instances row (second line of the "Where" column).</summary>
-    private async Task FillInstanceGameNameAsync(InstanceItemViewModel row, Account acc)
+    /// <summary>One place lookup supplies both the running instance and recent games.</summary>
+    private async Task UpdateLaunchDetailsAsync(InstanceItemViewModel row, Account acc)
     {
         long placeId = row.PlaceId;
-        if (_gameNameCache.TryGetValue(placeId, out var cached)) { OnUi(() => row.GameName = cached); return; }
-        try
+        if (!_gameNameCache.TryGetValue(placeId, out var name))
         {
-            var name = await new GamesClient(_svc.Pool.Get(acc)).GetPlaceNameAsync(placeId);
-            if (!string.IsNullOrWhiteSpace(name))
-            {
-                _gameNameCache[placeId] = name!;
-                OnUi(() =>
-                {
-                    row.GameName = name!;
-                    var av = Accounts.FirstOrDefault(a => a.Id == acc.Id);
-                    if (av is not null && av.IsInGame) av.InGameName = name!;
-                });
-            }
+            try { name = await new GamesClient(_svc.Pool.Get(acc)).GetPlaceNameAsync(placeId); }
+            catch { /* leave the id-only line */ }
+            if (!string.IsNullOrWhiteSpace(name)) _gameNameCache[placeId] = name;
         }
-        catch { /* name is a nicety; leave the id-only line */ }
+        row.GameName = name ?? "";
+        if (Instances.Contains(row) && _rows.TryGetValue(acc.Id, out var av) && av.IsInGame && row.GameName.Length > 0)
+            av.InGameName = row.GameName;
+        RecordRecent(placeId, row.GameName);
     }
 
     /// <summary>Right-click "Leave current instance" — close whatever this account is currently running.</summary>
@@ -1120,18 +1120,8 @@ public partial class MainViewModel : ObservableObject
     [RelayCommand]
     private void AddAccount()
     {
-        var before = _svc.Accounts.Accounts.Select(a => a.Id).ToHashSet();
         var win = new AddAccountWindow(_svc) { Owner = Application.Current.MainWindow };
-        if (win.ShowDialog() != true) return;
-
-        RebuildCategories();
-        ReloadAccounts();
-        Status = "Account added.";
-
-        // The Add dialog already validated the cookie, but the new row's health starts "unknown"
-        // (KeepAlive has no cached result) — refresh it so it shows "Signed in" without a restart.
-        foreach (var row in Accounts.Where(r => !before.Contains(r.Id)).ToList())
-            _ = RefreshAccountHealthAsync(row);
+        if (win.ShowDialog() == true) Status = "Account added.";
     }
 
     /// <summary>Import accounts from ic3w0lf22's Roblox Account Manager (its AccountData.json).</summary>
@@ -1166,13 +1156,13 @@ public partial class MainViewModel : ObservableObject
         }
 
         var existing = _svc.Accounts.Accounts;
+        var userIds = existing.Select(a => a.UserId).ToHashSet();
+        var tokens = existing.Select(a => a.SecurityToken).ToHashSet(StringComparer.Ordinal);
         var toAdd = new List<Account>();
         int skipped = 0;
         foreach (var r in ramAccounts)
         {
-            if (existing.Any(a => a.UserId == r.UserID ||
-                    string.Equals(a.SecurityToken, r.SecurityToken, StringComparison.Ordinal)) ||
-                toAdd.Any(a => a.UserId == r.UserID))
+            if (tokens.Contains(r.SecurityToken) || !userIds.Add(r.UserID))
             {
                 skipped++;
                 continue;
@@ -1194,16 +1184,13 @@ public partial class MainViewModel : ObservableObject
         }
 
         int added = _svc.Accounts.AddMany(toAdd);
-        RebuildCategories();
-        ReloadAccounts();
         Status = added == 0
             ? $"Nothing imported — all *{skipped} account(s)* are already here."
             : $"Imported *{added} account(s)*" + (skipped > 0 ? $", skipped {skipped} already present." : ".");
 
         // check the freshly imported cookies in the background so the health dots settle
-        foreach (var acc in toAdd)
-            _ = _svc.KeepAlive.RefreshAsync(acc);
-        await Task.CompletedTask;
+        foreach (var batch in toAdd.Chunk(4))
+            await Task.WhenAll(batch.Where(a => _rows.ContainsKey(a.Id)).Select(a => _svc.KeepAlive.RefreshAsync(a)));
     }
 
     private static string BuildImportedNote(RamImporter.RamAccount r)
@@ -1228,11 +1215,8 @@ public partial class MainViewModel : ObservableObject
                 $"Remove {what}? The stored cookie{(items.Count == 1 ? "" : "s")} will be deleted.",
                 "MultiRoblox", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) != MessageBoxResult.Yes)
             return;
-        foreach (var vm in items)
-        {
-            _svc.Pool.Invalidate(vm.Id);
-            _svc.Accounts.Remove(vm.Id);
-        }
+        foreach (var vm in items) _svc.Pool.Invalidate(vm.Id);
+        _svc.Accounts.RemoveMany(items.Select(vm => vm.Id));
     }
 
     [RelayCommand(CanExecute = nameof(HasSelection))]
@@ -1252,19 +1236,7 @@ public partial class MainViewModel : ObservableObject
         var vm = item ?? SelectedAccount;
         if (vm is null) return;
         var win = new AddAccountWindow(_svc, vm.Model) { Owner = Application.Current.MainWindow };
-        if (win.ShowDialog() == true)
-        {
-            _ = RefreshAccountHealthAsync(vm);
-            Status = $"Re-logged in *{vm.Label}*.";
-        }
-    }
-
-    private async Task RefreshAccountHealthAsync(AccountItemViewModel vm)
-    {
-        vm.Refresh();
-        var health = await _svc.KeepAlive.RefreshAsync(vm.Model);
-        vm.Health = health;
-        vm.Refresh();
+        if (win.ShowDialog() == true) Status = $"Re-logged in *{vm.Label}*.";
     }
 
     [RelayCommand(CanExecute = nameof(HasSelection))]
@@ -1413,7 +1385,7 @@ public partial class MainViewModel : ObservableObject
                 UpdateProgress = p;
                 UpdateHeadline = p >= 1 ? "Installing…" : $"Downloading… {p:P0}";
             }));
-            await new UpdateService().DownloadAndApplyAsync(_cachedUpdate, progress);
+            await _updates.DownloadAndApplyAsync(_cachedUpdate, progress);
             UpdateHeadline = "Restarting…";
             await Task.Delay(400);
             ((App)Application.Current).ShutdownApp();
@@ -1428,7 +1400,7 @@ public partial class MainViewModel : ObservableObject
     {
         try
         {
-            var info = await new UpdateService().CheckAsync();
+            var info = await _updates.CheckAsync();
             _cachedUpdate = info;
             OnUi(() =>
             {

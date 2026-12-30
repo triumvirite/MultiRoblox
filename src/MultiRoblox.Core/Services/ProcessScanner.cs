@@ -19,7 +19,9 @@ public static class ProcessScanner
             using var searcher = new ManagementObjectSearcher(
                 "SELECT ProcessId, ParentProcessId, Name, CommandLine, CreationDate FROM Win32_Process " +
                 "WHERE Name = 'RobloxPlayerBeta.exe' OR Name = 'RobloxCrashHandler.exe'");
-            foreach (ManagementObject mo in searcher.Get())
+            using var matches = searcher.Get();
+            foreach (ManagementObject mo in matches)
+            using (mo)
             {
                 int pid = Convert.ToInt32(mo["ProcessId"]);
                 int ppid = mo["ParentProcessId"] is { } pp ? Convert.ToInt32(pp) : 0;
@@ -38,6 +40,7 @@ public static class ProcessScanner
             // WMI unavailable — fall back to a name-only scan without command lines / parents.
             foreach (var n in Names)
             foreach (var p in Process.GetProcessesByName(n))
+            using (p)
             {
                 try { result.Add(new RobloxProcess(p.Id, 0, n, "", p.StartTime)); }
                 catch { }

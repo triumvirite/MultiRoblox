@@ -27,6 +27,8 @@ public sealed class RobloxInstance
     public RobloxProcessGroup? Group { get; set; }
 
     public int RootPid { get; set; }
+    internal System.Diagnostics.Process? RootProcess { get; set; }
+    internal IntPtr WindowHandle { get; set; }
 
     /// <summary>Cascade position for this client's window (0 = first opened).</summary>
     public int CascadeSlot { get; set; }

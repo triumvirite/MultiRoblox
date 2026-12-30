@@ -80,9 +80,9 @@ public sealed class AccountStore
             try
             {
                 using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                using var ms = new MemoryStream();
-                fs.CopyTo(ms);
-                return ms.ToArray();
+                byte[] data = new byte[fs.Length];
+                fs.ReadExactly(data);
+                return data;
             }
             catch (IOException) when (attempt < 10)
             {
@@ -141,9 +141,12 @@ public sealed class AccountStore
         return added;
     }
 
-    public void Remove(Guid id)
+    public void Remove(Guid id) => RemoveMany(new[] { id });
+
+    public void RemoveMany(IEnumerable<Guid> ids)
     {
-        _accounts.RemoveAll(a => a.Id == id);
+        var removed = ids.ToHashSet();
+        if (_accounts.RemoveAll(a => removed.Contains(a.Id)) == 0) return;
         Normalize();
         SaveAllowingEmpty();
         Changed?.Invoke(this, EventArgs.Empty);
@@ -173,11 +176,15 @@ public sealed class AccountStore
     /// <summary>Persist a new ordering. <paramref name="orderedIds"/> is the full list top-to-bottom.</summary>
     public void Reorder(IReadOnlyList<Guid> orderedIds)
     {
+        var byId = _accounts.ToDictionary(a => a.Id);
+        bool changed = false;
         for (int i = 0; i < orderedIds.Count; i++)
         {
-            var acc = FindById(orderedIds[i]);
-            if (acc is not null) acc.Order = i;
+            if (!byId.TryGetValue(orderedIds[i], out var acc) || acc.Order == i) continue;
+            acc.Order = i;
+            changed = true;
         }
+        if (!changed) return;
         Save();
         Changed?.Invoke(this, EventArgs.Empty);
     }

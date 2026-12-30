@@ -19,17 +19,19 @@ public sealed class InstanceManager : IDisposable
     private readonly ObservableCollection<RobloxInstance> _instances = new();
     private readonly object _gate = new();
     private readonly Timer _poll;
-    private readonly WindowLifetimeWatcher _windows;
+    private WindowLifetimeWatcher? _windows;
+    private int _polling;
+    private long _nextSweep;
     private volatile bool _disposed;
 
     public InstanceManager(ILogger<InstanceManager>? log = null)
     {
         _log = log;
-        _windows = new WindowLifetimeWatcher(log);
-        _poll = new Timer(_ => SafePoll(), null, TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
+        Instances = new(_instances);
+        _poll = new Timer(_ => SafePoll());
     }
 
-    public ReadOnlyObservableCollection<RobloxInstance> Instances => new(_instances);
+    public ReadOnlyObservableCollection<RobloxInstance> Instances { get; }
 
     /// <summary>Raised (off the UI thread) whenever an instance's state changes or it's removed.</summary>
     public event EventHandler<RobloxInstance>? InstanceChanged;
@@ -41,6 +43,7 @@ public sealed class InstanceManager : IDisposable
 
     // --- registration -------------------------------------------------
 
+    /// <summary>Takes ownership of the launched process and job until the instance is removed.</summary>
     public RobloxInstance Register(Account account, JoinRequest join,
         Process process, RobloxProcessGroup? group, long browserTrackerId)
     {
@@ -53,30 +56,52 @@ public sealed class InstanceManager : IDisposable
             JobId = join.JobId,
             Group = group,
             RootPid = SafePid(process),
+            RootProcess = process,
         };
 
         lock (_gate)
         {
             inst.CascadeSlot = _instances.Count;   // 0 for the first, 1 for the next, …
             _instances.Add(inst);
+            if (_instances.Count == 1)
+                _poll.Change(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3));
+            if (inst.RootPid > 0)
+            {
+                _windows ??= new WindowLifetimeWatcher(_log);
+                _windows.Watch(inst.RootPid, SafePoll);
+                try
+                {
+                    process.Exited += (_, _) => SafePoll();
+                    process.EnableRaisingEvents = true;
+                }
+                catch { }   // polling still covers a fast exit
+            }
         }
 
-        WatchRoot(inst);
         _log?.LogInformation("Registered instance {Id} ({Account}) root pid {Pid}", inst.Id, account.Username, inst.RootPid);
         return inst;
     }
 
-    private void WatchRoot(RobloxInstance inst)
+    private bool Remove(RobloxInstance inst, InstanceState state)
     {
-        if (inst.RootPid <= 0) return;
-        try
+        WindowLifetimeWatcher? stopped = null;
+        lock (_gate)
         {
-            var p = Process.GetProcessById(inst.RootPid);
-            p.EnableRaisingEvents = true;
-            p.Exited += (_, _) => SafePoll();
+            if (_disposed || !_instances.Remove(inst)) return false;
+            inst.State = state;
+            _windows?.Unwatch(inst.RootPid);
+            if (_instances.Count == 0)
+            {
+                _poll.Change(Timeout.Infinite, Timeout.Infinite);
+                stopped = _windows;
+                _windows = null;
+                WindowArranger.Reset();
+            }
         }
-        catch { }
-        _windows.Watch(inst.RootPid, SafePoll);
+        inst.RootProcess?.Dispose();
+        inst.RootProcess = null;
+        if (stopped is not null) Task.Run(stopped.Dispose);
+        return true;
     }
 
     // --- explicit teardown -----------------------------------------
@@ -84,22 +109,9 @@ public sealed class InstanceManager : IDisposable
     /// <summary>"Leave" — kill this instance's group and drop it. Safe on an already-gone instance.</summary>
     public void Terminate(RobloxInstance? inst)
     {
-        if (inst is null) return;
-        RobloxInstance? tracked;
-        bool empty;
-        lock (_gate)
-        {
-            tracked = _instances.FirstOrDefault(i => i.Id == inst.Id) ?? inst;
-            _instances.Remove(tracked);
-            empty = _instances.Count == 0;
-        }
-        if (empty) WindowArranger.Reset();
-        if (tracked.State is InstanceState.Terminated) return;
-        tracked.State = InstanceState.Terminated;
-
-        _windows.Unwatch(tracked.RootPid);
-        Task.Run(() => KillGroup(tracked, "terminate"));
-        RaiseChanged(tracked);
+        if (inst is null || !Remove(inst, InstanceState.Terminated)) return;
+        Task.Run(() => KillGroup(inst, "terminate"));
+        RaiseChanged(inst);
     }
 
     /// <summary>"Close all" — tear down every tracked instance, plus a sweep for anything ours left over.</summary>
@@ -167,25 +179,60 @@ public sealed class InstanceManager : IDisposable
 
     private void SafePoll()
     {
-        if (_disposed) return;
-        try { Poll(); }
+        if (_disposed || Interlocked.Exchange(ref _polling, 1) != 0) return;
+        try { Poll(SafeScan); }
         catch (Exception ex) { _log?.LogDebug(ex, "poll failed"); }
+        finally { Volatile.Write(ref _polling, 0); }
     }
 
-    private void Poll()
+    internal void Poll(Func<IReadOnlyList<RobloxProcess>> scan)
     {
+        IReadOnlyList<RobloxProcess>? processes = null;
+        long now = Environment.TickCount64;
+        bool sweep = now >= _nextSweep;
+        if (sweep) _nextSweep = now + 30_000;
         foreach (var inst in Snapshot())
         {
-            if (inst.State is InstanceState.Terminated) continue;
+            if (_disposed || inst.State is InstanceState.Terminated) continue;
 
-            AdoptStragglers(inst);
+            // A visible window still owned by this job needs no Process lookup or desktop enumeration.
+            var pids = inst.Group?.Pids() ?? Array.Empty<int>();
+            int windowPid = WindowLifetimeWatcher.VisibleOwner(inst.WindowHandle);
+            bool alive = windowPid > 0 && pids.Contains(windowPid);
+            if (!alive)
+            {
+                windowPid = 0;
+                inst.WindowHandle = IntPtr.Zero;
+                foreach (int pid in pids)
+                {
+                    alive |= InspectProcess(inst, pid, out windowPid);
+                    if (windowPid > 0) break;
+                }
+            }
 
-            bool alive = GroupAlive(inst, out bool hasWindow, out int windowPid);
+            // Share one WMI snapshot across all launches, missing windows and periodic sweeps.
+            if (sweep || !inst.HadWindow || windowPid == 0)
+            {
+                processes ??= scan();
+                string tracker = inst.BrowserTrackerId.ToString();
+                foreach (var p in processes)
+                {
+                    if (pids.Contains(p.Pid)) continue;
+                    bool client = p.CommandLine.Contains(tracker);
+                    if (!client && !(p.Name.Contains("Crash", StringComparison.OrdinalIgnoreCase) && pids.Contains(p.ParentPid)))
+                        continue;
+                    inst.Group?.Adopt(p.Pid);
+                    if (client && windowPid == 0)
+                        alive |= InspectProcess(inst, p.Pid, out windowPid);
+                }
+            }
+
+            bool hasWindow = windowPid > 0;
             if (hasWindow)
             {
                 inst.HadWindow = true;
                 inst.WindowGoneSince = null;
-                if (!inst.Positioned && windowPid > 0)
+                if (!inst.Positioned)
                 {
                     inst.Positioned = true;
                     int slot = inst.CascadeSlot;
@@ -204,59 +251,35 @@ public sealed class InstanceManager : IDisposable
 
             if (closedToTray || processGone)
             {
-                bool empty;
-                lock (_gate) { _instances.Remove(inst); empty = _instances.Count == 0; }
-                if (empty) WindowArranger.Reset();
-                inst.State = InstanceState.Closed;
-                _windows.Unwatch(inst.RootPid);
+                if (!Remove(inst, InstanceState.Closed)) continue;
                 _log?.LogInformation("Instance {Id} gone ({Why})", inst.Id, closedToTray ? "tray-closed" : "exited");
                 Task.Run(() => KillGroup(inst, "detected-closed"));
                 RaiseChanged(inst);
             }
             else if (alive && hasWindow && inst.State != InstanceState.Running)
             {
-                inst.State = InstanceState.Running;
+                lock (_gate)
+                {
+                    if (_disposed || inst.State != InstanceState.Launching) continue;
+                    inst.State = InstanceState.Running;
+                }
                 RaiseChanged(inst);
             }
         }
     }
 
-    /// <summary>Is any client process for this instance still running? (job first, WMI fallback)</summary>
-    private bool GroupAlive(RobloxInstance inst, out bool hasWindow, out int windowPid)
+    private static bool InspectProcess(RobloxInstance inst, int pid, out int windowPid)
     {
-        hasWindow = false;
         windowPid = 0;
-        bool alive = false;
-
-        IEnumerable<int> candidates = inst.Group?.Pids() ?? Enumerable.Empty<int>();
-        if (!candidates.Any())
-            candidates = SafeScan()
-                .Where(p => p.CommandLine.Contains(inst.BrowserTrackerId.ToString()))
-                .Select(p => p.Pid);
-
-        foreach (int pid in candidates.Distinct())
+        try
         {
-            try
-            {
-                using var p = Process.GetProcessById(pid);
-                if (p.HasExited) continue;
-                if (p.ProcessName.Contains("Crash", StringComparison.OrdinalIgnoreCase)) continue;
-                alive = true;
-                p.Refresh();
-                if (p.MainWindowHandle != IntPtr.Zero) { hasWindow = true; windowPid = pid; }
-            }
-            catch { }
+            using var p = Process.GetProcessById(pid);
+            if (p.HasExited || p.ProcessName.Contains("Crash", StringComparison.OrdinalIgnoreCase)) return false;
+            inst.WindowHandle = p.MainWindowHandle;
+            if (inst.WindowHandle != IntPtr.Zero) windowPid = pid;
+            return true;
         }
-        return alive;
-    }
-
-    private void AdoptStragglers(RobloxInstance inst)
-    {
-        if (inst.Group is not { } g) return;
-        foreach (var p in SafeScan())
-            if (p.CommandLine.Contains(inst.BrowserTrackerId.ToString()) ||
-                (p.Name.Contains("Crash", StringComparison.OrdinalIgnoreCase) && g.Pids().Contains(p.ParentPid)))
-                g.Adopt(p.Pid);
+        catch { return false; }
     }
 
     // --- helpers ------------------------------------------------
@@ -295,10 +318,16 @@ public sealed class InstanceManager : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
-        _poll.Dispose();
-        _windows.Dispose();
+        lock (_gate)
+        {
+            _disposed = true;
+            _poll.Dispose();
+        }
+        _windows?.Dispose();
         foreach (var i in Snapshot())
+        {
+            i.RootProcess?.Dispose();
             try { i.Group?.Dispose(); } catch { }
+        }
     }
 }

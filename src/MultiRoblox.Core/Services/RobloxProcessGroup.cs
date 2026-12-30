@@ -93,7 +93,7 @@ public sealed class RobloxProcessGroup : IDisposable
     {
         foreach (int pid in Pids())
         {
-            try { if (!Process.GetProcessById(pid).HasExited) return true; }
+            try { using var p = Process.GetProcessById(pid); if (!p.HasExited) return true; }
             catch { }
         }
         return false;

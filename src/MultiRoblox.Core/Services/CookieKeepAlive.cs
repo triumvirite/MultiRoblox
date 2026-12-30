@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using MultiRoblox.Core.Models;
 using MultiRoblox.Core.Storage;
@@ -19,7 +20,8 @@ public sealed class CookieKeepAlive : IDisposable
     private readonly RobloxClientPool _pool;
     private readonly SettingsStore _settings;
     private readonly ILogger<CookieKeepAlive>? _log;
-    private readonly Dictionary<Guid, AccountHealth> _health = new();
+    private readonly ConcurrentDictionary<Guid, AccountHealth> _health = new();
+    private int _refreshing;
     private Timer? _timer;
 
     public CookieKeepAlive(AccountStore store, RobloxClientPool pool, SettingsStore settings,
@@ -76,21 +78,32 @@ public sealed class CookieKeepAlive : IDisposable
             return GetHealth(account.Id); // network blip — keep prior state
         }
 
-        if (GetHealth(account.Id) != health)
-        {
-            _health[account.Id] = health;
-            HealthChanged?.Invoke(this, (account.Id, health));
-        }
+        SetHealth(account.Id, health);
         return health;
+    }
+
+    /// <summary>Reuse the successful validation from the login dialog.</summary>
+    public void MarkValidated(Guid id) => SetHealth(id, AccountHealth.Valid);
+
+    private void SetHealth(Guid id, AccountHealth health)
+    {
+        if (GetHealth(id) == health) return;
+        _health[id] = health;
+        HealthChanged?.Invoke(this, (id, health));
     }
 
     public async Task RefreshAllAsync(CancellationToken ct = default)
     {
-        foreach (var acc in _store.Accounts)
+        if (Interlocked.Exchange(ref _refreshing, 1) != 0) return;
+        try
         {
-            if (ct.IsCancellationRequested) return;
-            await RefreshAsync(acc, ct);
+            foreach (var acc in _store.Accounts)
+            {
+                if (ct.IsCancellationRequested) return;
+                await RefreshAsync(acc, ct);
+            }
         }
+        finally { Volatile.Write(ref _refreshing, 0); }
     }
 
     public void Dispose() => Stop();

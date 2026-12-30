@@ -34,6 +34,41 @@ public class StorageTests
     }
 
     [Fact]
+    public void Batch_removal_and_reorder_preserve_order_and_notify_once_per_change()
+    {
+        string path = Path.Combine(Path.GetTempPath(), $"mr-test-{Guid.NewGuid():N}.dat");
+        try
+        {
+            var store = new AccountStore(path, new SecretProtector());
+            var ids = Enumerable.Range(0, 100).Select(_ => Guid.NewGuid()).ToArray();
+            store.AddMany(ids.Select(id => new Account { Id = id }));
+            int changes = 0;
+            store.Changed += (_, _) => changes++;
+
+            store.Reorder(ids);
+            Assert.Equal(0, changes);
+            Array.Reverse(ids);
+            store.Reorder(ids);
+            Assert.Equal(1, changes);
+            store.RemoveMany(ids[1..^1]);
+            Assert.Equal(2, changes);
+
+            var reopened = new AccountStore(path, new SecretProtector());
+            reopened.Load();
+            Assert.Equal(new[] { ids[0], ids[^1] }, reopened.Accounts.Select(a => a.Id));
+            Assert.Equal(new[] { 0, 1 }, reopened.Accounts.Select(a => a.Order));
+            store.RemoveMany(ids);
+            Assert.Equal(3, changes);
+            reopened.Load();
+            Assert.Empty(reopened.Accounts);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void SettingsStore_roundtrips_and_survives_a_corrupt_file()
     {
         string path = Path.Combine(Path.GetTempPath(), $"mr-settings-{Guid.NewGuid():N}.json");

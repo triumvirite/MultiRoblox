@@ -10,14 +10,9 @@ namespace MultiRoblox.Core.Services;
 public sealed class AccountUtilities
 {
     private readonly RobloxClient _client;
-    private readonly HttpClient _http;
+    private readonly HttpClient _http = RobloxClient.RequestClient;
 
-    public AccountUtilities(RobloxClient client)
-    {
-        _client = client;
-        _http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        _http.DefaultRequestHeaders.UserAgent.ParseAdd("MultiRoblox/1.0");
-    }
+    public AccountUtilities(RobloxClient client) => _client = client;
 
     public sealed record Overview(
         long UserId, string Username, string DisplayName, string Description,
