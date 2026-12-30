@@ -67,7 +67,7 @@ jobs:
           if (-not $bullets) { $bullets = @("- Maintenance build") }
 
           $body = "### What's new`n" + ($bullets -join "`n") +
-                  "`n`nDownload ``MultiRoblox.exe`` (or the zip) and run it - no install, .NET bundled. Windows 10/11 x64."
+                  "`n`nDownload ``MultiRoblox-Rust.exe`` for the lightweight native app or ``MultiRoblox.exe`` for the C# app. The zip contains C# and the README. Windows 10/11 x64."
           $body | Out-File notes.md -Encoding utf8
           "file=notes.md" | Out-File $env:GITHUB_OUTPUT -Append
           Write-Host $body
@@ -81,6 +81,18 @@ jobs:
           -p:Version=${{ steps.ver.outputs.version }}
           -p:FileVersion=${{ steps.ver.outputs.version }}
           -p:AssemblyVersion=${{ steps.ver.outputs.version }}
+
+      - name: Build and test the native Windows executable
+        shell: pwsh
+        env:
+          MULTIROBLOX_VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust MSVC toolchain unavailable' }
+          ./src/MultiRoblox.Rust/build.ps1
+          cargo test --locked --manifest-path src/MultiRoblox.Rust/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Rust tests failed' }
+          Copy-Item src/MultiRoblox.Rust/target/release/multiroblox.exe MultiRoblox-Rust.exe
 
       - name: Package
         id: pkg
@@ -114,7 +126,7 @@ jobs:
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release edit $tag --title $title --notes-file $notesFile --target ${{ github.sha }} --latest --prerelease=false
-            gh release upload $tag $zip "${{ steps.pkg.outputs.exe }}" --clobber
+            gh release upload $tag $zip "${{ steps.pkg.outputs.exe }}" MultiRoblox-Rust.exe --clobber
           } else {
-            gh release create $tag $zip "${{ steps.pkg.outputs.exe }}" --title $title --notes-file $notesFile --target ${{ github.sha }} --latest
+            gh release create $tag $zip "${{ steps.pkg.outputs.exe }}" MultiRoblox-Rust.exe --title $title --notes-file $notesFile --target ${{ github.sha }} --latest
           }

@@ -3,11 +3,17 @@
 A Roblox account manager for Windows — add accounts, launch any of them into a game,
 run several game clients at once, and actually close them when you're done.
 
-This stores nothing off your machine, and talks only to official `*.roblox.com` endpoints.
+MultiRoblox stores your profile locally. The app uses Roblox services for accounts and games and GitHub for release checks and updates.
+
+## Native Rust version
+
+Download **MultiRoblox-Rust.exe** from [Releases](../../releases) for the lightweight Windows x64 app. Close the C# app, including its tray icon, before starting Rust. Both builds share your Windows-encrypted account file and settings. Run with `--demo` for an offline preview.
+
+The Rust build includes a sortable account grid, JSON themes, encrypted backups, Roblox sign-in, player search, game launching and client management. It uses browser sign-in for accounts imported from a plain RAM JSON list. Raw session export, cookie paste and ticket export are unavailable. See the [Rust guide](src/MultiRoblox.Rust/README.md) and [benchmarks](benchmarks/NATIVE.md).
 
 ---
 
-## Quick start
+## C# quick start
 
 **You do not install anything.** MultiRoblox is a single program you run directly.
 
@@ -33,11 +39,11 @@ Windows 10/11 x64 only. WebView2 (used by the login window) is already on Window
 usually is too, otherwise get the "Evergreen Runtime" from Microsoft.
 
 Your data lives in `%AppData%\MultiRoblox\` — `accounts.dat` (encrypted with your Windows login via
-DPAPI), `settings.json`, `themes\`, `logs\`. Nothing leaves your PC.
+DPAPI), `settings.json`, `themes\`, `logs\`.
 
 ---
 
-## Features
+## C# features
 
 - **Accounts sidebar** — every account listed on the left, grouped by a label you set, reorderable by
   drag or the ↑/↓ buttons, with a live search box.
@@ -97,6 +103,7 @@ the stored copy.
 
 | Project | Role |
 |---|---|
+| `src/MultiRoblox.Rust` | Native Windows app and packaging |
 | `src/MultiRoblox.Core` | storage, Roblox web client, launcher, singleton holder, instance manager |
 | `src/MultiRoblox.App` | WPF UI — builds `MultiRoblox.exe` |
 | `src/MultiRoblox.WebApi` | in-process localhost control API |
